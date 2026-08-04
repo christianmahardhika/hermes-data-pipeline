@@ -12,9 +12,10 @@ use crate::config::ServiceConfig;
 
 /// ArangoDB operations trait for dependency injection and testing
 #[async_trait::async_trait]
-pub trait ArangoOperations {
+pub trait ArangoOperations: Send + Sync {
     async fn create_collection(&self, name: &str) -> Result<()>;
     async fn insert_document(&self, collection: &str, document: &Value) -> Result<()>;
+    async fn upsert_document(&self, collection: &str, filter_key: &str, filter_value: &Value, document: &Value) -> Result<()>;
     async fn query_documents(&self, aql: &str) -> Result<Vec<Value>>;
     async fn health_check(&self) -> Result<bool>;
 }
@@ -54,8 +55,11 @@ impl ArangoClient {
     pub async fn initialize_collections(&self) -> Result<()> {
         let collections = vec![
             "indonesian_stocks",
-            "articles", 
+            "articles",
+            "market_articles",
             "commodities",
+            "monetary_policy",
+            "economic_indicators",
             "geopolitical_signals",
         ];
 
@@ -94,6 +98,14 @@ impl ArangoOperations for ArangoClient {
     async fn insert_document(&self, collection: &str, _document: &Value) -> Result<()> {
         // TODO: Implement actual HTTP call when reqwest/OpenSSL is available
         info!("Mock: Inserting document into collection '{}'", collection);
+        Ok(())
+    }
+
+    /// Upsert a document (insert or update if exists based on filter key)
+    async fn upsert_document(&self, collection: &str, filter_key: &str, filter_value: &Value, document: &Value) -> Result<()> {
+        // TODO: Implement actual HTTP call when reqwest/OpenSSL is available
+        // AQL: UPSERT { [filter_key]: filter_value } INSERT doc UPDATE doc IN collection
+        info!("Mock: Upserting document into '{}' (key: {} = {})", collection, filter_key, filter_value);
         Ok(())
     }
 
@@ -140,6 +152,14 @@ impl ArangoOperations for MockArangoClient {
     async fn insert_document(&self, _collection: &str, _document: &Value) -> Result<()> {
         if self.should_fail {
             Err(anyhow!("Mock: Document insertion failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn upsert_document(&self, _collection: &str, _filter_key: &str, _filter_value: &Value, _document: &Value) -> Result<()> {
+        if self.should_fail {
+            Err(anyhow!("Mock: Document upsert failed"))
         } else {
             Ok(())
         }

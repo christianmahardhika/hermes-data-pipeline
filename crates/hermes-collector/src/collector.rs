@@ -8,8 +8,10 @@ use crate::{
 };
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, warn, error, debug};
+use hermes_common::arangodb::ArangoOperations;
 
 /// Main Hermes collector for RSS feeds with circuit breaker resilience
 pub struct HermesCollector<T: HttpClient> {
@@ -18,6 +20,8 @@ pub struct HermesCollector<T: HttpClient> {
     pub rss_fetcher: RssFetcher<T>,
     pub max_concurrent_feeds: usize,
     pub collection_timeout_seconds: u64,
+    /// Optional ArangoDB client for persisting collected articles
+    arango_client: Option<Arc<dyn ArangoOperations>>,
 }
 
 impl<T: HttpClient> HermesCollector<T> {
@@ -29,7 +33,14 @@ impl<T: HttpClient> HermesCollector<T> {
             rss_fetcher: RssFetcher::new(http_client),
             max_concurrent_feeds: 10,
             collection_timeout_seconds: 30,
+            arango_client: None,
         }
+    }
+
+    /// Attach ArangoDB client for data persistence
+    pub fn with_arango(mut self, client: Arc<dyn ArangoOperations>) -> Self {
+        self.arango_client = Some(client);
+        self
     }
 
     /// Configure collector with sources and settings
@@ -51,6 +62,46 @@ impl<T: HttpClient> HermesCollector<T> {
     pub fn with_max_concurrent(mut self, max_concurrent: usize) -> Self {
         self.max_concurrent_feeds = max_concurrent;
         self
+    }
+
+    /// Push collected articles to ArangoDB `market_articles` collection.
+    /// Upserts based on article URL to avoid duplicates.
+    /// Silent operation — errors are logged but not propagated.
+    pub async fn push_to_arangodb(&self, feed_result: &RssFeedResult) {
+        let client = match &self.arango_client {
+            Some(c) => c,
+            None => return, // No DB configured, skip silently
+        };
+
+        for item in &feed_result.items {
+            let doc = serde_json::json!({
+                "title": item.title,
+                "url": item.link,
+                "source": feed_result.source.name,
+                "category": format!("{:?}", feed_result.source.category),
+                "published_at": item.pub_date,
+                "collected_at": chrono::Utc::now().to_rfc3339(),
+                "description": item.description,
+                "guid": item.guid,
+                "is_indonesian": feed_result.source.is_indonesian_market_related(),
+            });
+
+            let filter_value = serde_json::json!(&item.link);
+
+            if let Err(e) = client.upsert_document(
+                "market_articles",
+                "url",
+                &filter_value,
+                &doc,
+            ).await {
+                error!(
+                    source = %feed_result.source.name,
+                    url = %item.link,
+                    error = %e,
+                    "Failed to push article to ArangoDB"
+                );
+            }
+        }
     }
 
     /// Collect RSS feeds from all configured sources
@@ -221,6 +272,7 @@ mod tests {
         assert_eq!(collector.circuit_breakers.len(), 0);
         assert_eq!(collector.max_concurrent_feeds, 10);
         assert_eq!(collector.collection_timeout_seconds, 30);
+        assert!(collector.arango_client.is_none());
     }
 
     #[test]
@@ -247,6 +299,14 @@ mod tests {
         assert_eq!(collector.circuit_breakers.len(), 2);
         assert!(collector.circuit_breakers.contains_key("kompas"));
         assert!(collector.circuit_breakers.contains_key("detik"));
+    }
+
+    #[test]
+    fn test_hermes_collector_with_arango() {
+        let client = MockHttpClient::new();
+        let arango = Arc::new(hermes_common::arangodb::MockArangoClient::new());
+        let collector = HermesCollector::new(client).with_arango(arango);
+        assert!(collector.arango_client.is_some());
     }
 
     #[test]
