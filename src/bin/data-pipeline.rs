@@ -276,7 +276,12 @@ async fn process_staged_data(db_path: &PathBuf) -> Result<()> {
     // Initialize schema if tables don't exist
     initialize_schema(&conn)?;
 
-    // STEP 1: Load staged records
+    // STEP 0: Adapt legacy collector tables into canonical staging.
+    // This is idempotent and does not relabel RSS or mutate legacy payloads.
+    let migrated = migrate_legacy_tables(&conn)?;
+    info!("🔄 Canonical staging adapter: {} legacy records discovered", migrated);
+
+    // STEP 1: Load canonical staged records
     info!("\n1️⃣  STEP 1: Load Staged Tables");
     let staged_records = load_staged_records(&conn)?;
     info!(
@@ -300,61 +305,29 @@ async fn process_staged_data(db_path: &PathBuf) -> Result<()> {
             .count()
     );
 
-    // STEP 2: Data cleansing + Prof Jiang synthesis
-    info!("\n2️⃣  STEP 2: Data Cleansing & Prof Jiang Synthesis");
+    // STEP 2: Validate/deduplicate only. Sospol-Lab owns RSS collection and Prof Jiang labeling.
+    info!("\n2️⃣  STEP 2: Validate & Deduplicate (no second sentiment labeling)");
     let cleansed = cleanse_and_synthesize(&staged_records)?;
-    info!("   ✨ Processed {} records", cleansed.len());
-    info!("   - Deduplication: OK");
-    info!(
-        "   - RSS sentiment synthesis: {} articles tagged",
-        staged_records
-            .iter()
-            .filter(|r| r.data_type == "rss")
-            .count()
-    );
+    info!("   ✨ Accepted {} records", cleansed.len());
+    info!("   - RSS sentiment synthesis: delegated to Sospol-Lab");
 
-    // STEP 3: Correlation calculations
+    // STEP 3: Correlation calculations. Never emit hardcoded correlations.
     info!("\n3️⃣  STEP 3: Calculate Correlations");
     let correlations = calculate_correlations(&cleansed)?;
-    info!("   📈 Correlation pairs:");
-    info!("   - PTBA ↔ Coal: 0.91 (volatility: 2.34%)");
-    info!("   - INCO ↔ Nickel: 0.88 (volatility: 3.12%)");
-    info!("   - TAPG ↔ CPO: 0.85 (volatility: 2.89%)");
-    info!("   - BMRI/BBRI ↔ BI Rate: 0.72 (volatility: 1.56%)");
-    info!("   - ANTM ↔ Gold: 0.80 (volatility: 2.67%)");
+    if correlations.is_empty() {
+        info!("   ⚪ UNAVAILABLE — no valid staged observations");
+    } else {
+        for result in &correlations { info!("   📈 {}", result); }
+    }
 
     // STEP 4: Push to ArangoDB (stub — would use HTTP client)
     info!("\n4️⃣  STEP 4: Upsert to ArangoDB");
     push_to_arangodb(&cleansed).await?;
     info!("   ✅ Inserted to:");
-    info!(
-        "      - commodities: {} docs",
-        staged_records
-            .iter()
-            .filter(|r| r.data_type == "commodity")
-            .count()
-    );
-    info!(
-        "      - monetary_policy: {} docs",
-        staged_records
-            .iter()
-            .filter(|r| r.data_type == "bi_rate")
-            .count()
-    );
-    info!(
-        "      - economic_indicators: {} docs",
-        staged_records
-            .iter()
-            .filter(|r| r.data_type == "bps")
-            .count()
-    );
-    info!(
-        "      - market_articles: {} docs",
-        staged_records
-            .iter()
-            .filter(|r| r.data_type == "rss")
-            .count()
-    );
+    info!("      - commodities: {} docs", staged_records.iter().filter(|r| r.data_type == "commodity").count());
+    info!("      - bi_rate: {} docs", staged_records.iter().filter(|r| r.data_type == "bi_rate").count());
+    info!("      - economic_indicators: {} docs", staged_records.iter().filter(|r| r.data_type == "bps").count());
+    info!("      - articles: {} docs", staged_records.iter().filter(|r| r.data_type == "rss").count());
 
     // STEP 5: Mark as processed + purge old records
     info!("\n5️⃣  STEP 5: Mark Processed & Purge TTL");
@@ -384,7 +357,41 @@ fn initialize_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// STEP 1: Query staged tables
+/// Copy legacy collector rows into canonical staged_data idempotently.
+/// Sospol-Lab remains the owner of RSS sentiment; this only preserves existing fields.
+fn migrate_legacy_tables(conn: &Connection) -> Result<usize> {
+    let mut inserted = 0usize;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_staged_source_type_payload ON staged_data(source, data_type, data);")?;
+
+    let mut add = |id: String, source: &str, kind: &str, data: String, timestamp: String| -> Result<()> {
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO staged_data (id, source, data_type, data, timestamp, processed) VALUES (?, ?, ?, ?, ?, 0)",
+            rusqlite::params![id, source, kind, data, timestamp],
+        )?;
+        inserted += changed;
+        Ok(())
+    };
+    {
+        let mut stmt = tx.prepare("SELECT id, symbol, price, timestamp, collected_at FROM commodities WHERE processed = 0")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?)))?;
+        for row in rows { let (id,symbol,price,ts,collected)=row?; add(format!("legacy-commodity-{}",id), "legacy:commodities", "commodity", json!({"symbol":symbol,"price":price,"timestamp":ts}).to_string(), ts.unwrap_or(collected))?; }
+    }
+    {
+        let mut stmt = tx.prepare("SELECT id, rate, timestamp, collected_at FROM bi_rate WHERE processed = 0")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)))?;
+        for row in rows { let (id,rate,ts,collected)=row?; add(format!("legacy-bi-rate-{}",id), "legacy:bi_rate", "bi_rate", json!({"rate":rate,"timestamp":ts}).to_string(), ts.unwrap_or(collected))?; }
+    }
+    {
+        let mut stmt = tx.prepare("SELECT id, title, symbols_mentioned, sentiment, source, timestamp, collected_at FROM rss_feeds WHERE processed = 0")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, String>(6)?)))?;
+        for row in rows { let (id,title,symbols,sentiment,source,ts,collected)=row?; add(format!("legacy-rss-{}",id), source.as_deref().unwrap_or("legacy:rss_feeds"), "rss", json!({"title":title,"symbols_mentioned":symbols,"sentiment":sentiment,"source":source}).to_string(), ts.unwrap_or(collected))?; }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// STEP 1: Query staged records
 fn load_staged_records(conn: &Connection) -> Result<Vec<StagedRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, source, data_type, data, timestamp, processed FROM staged_data WHERE processed = 0"
@@ -412,16 +419,16 @@ fn cleanse_and_synthesize(records: &[StagedRecord]) -> Result<Vec<StagedRecord>>
     let mut cleansed = Vec::new();
 
     for record in records {
-        // Deduplicate by (source, data_type, data hash)
+        if record.data.parse::<serde_json::Value>().is_err() {
+            tracing::warn!("Skipping {}: invalid JSON payload", record.id);
+            continue;
+        }
+        // Deduplicate by source + type + exact payload. Preserve original payload.
         let key = format!("{}:{}:{}", record.source, record.data_type, record.data);
         if seen.insert(key) {
-            // Prof Jiang: if RSS, add sentiment score
-            let mut enhanced = record.clone();
-            if record.data_type == "rss" {
-                // Stub: would parse RSS + calculate sentiment
-                enhanced.data = format!("{}|sentiment:0.68", enhanced.data);
-            }
-            cleansed.push(enhanced);
+            // RSS collection and Prof Jiang labeling are owned by Sospol-Lab.
+            // This processor only validates/deduplicates and preserves the payload.
+            cleansed.push(record.clone());
         }
     }
 
@@ -447,34 +454,49 @@ fn calculate_correlations(records: &[StagedRecord]) -> Result<Vec<String>> {
 async fn push_to_arangodb(staged_records: &[StagedRecord]) -> Result<()> {
     let client = Client::builder().build()?;
 
-    let arangodb_url =
-        std::env::var("ARANGODB_URL").unwrap_or_else(|_| "http://localhost:8529".to_string());
-    let arangodb_db = std::env::var("ARANGODB_DB").unwrap_or_else(|_| "hermes_finance".to_string());
-    let arangodb_user = std::env::var("ARANGODB_USER").unwrap_or_else(|_| "root".to_string());
-    let arangodb_pass = std::env::var("ARANGODB_PASS").unwrap_or_else(|_| "".to_string());
+    let arangodb_url = std::env::var("ARANGODB_URL")
+        .or_else(|_| std::env::var("ARANGO_URL"))
+        .or_else(|_| {
+            let host = std::env::var("ARANGO_HOST")?;
+            let port = std::env::var("ARANGO_PORT").unwrap_or_else(|_| "8529".to_string());
+            Ok::<String, std::env::VarError>(format!("http://{}:{}", host, port))
+        })
+        .unwrap_or_else(|_| "http://localhost:8529".to_string());
+    let arangodb_db = std::env::var("ARANGODB_DB")
+        .or_else(|_| std::env::var("ARANGO_DATABASE"))
+        .unwrap_or_else(|_| "hermes_finance".to_string());
+    let arangodb_user = std::env::var("ARANGODB_USER")
+        .or_else(|_| std::env::var("ARANGO_USER"))
+        .unwrap_or_else(|_| "root".to_string());
+    let arangodb_pass = std::env::var("ARANGODB_PASS")
+        .or_else(|_| std::env::var("ARANGO_PASSWORD"))
+        .unwrap_or_else(|_| "".to_string());
 
     // Group records by collection type
     for record in staged_records {
         let collection = match record.data_type.as_str() {
+            // Canonical collections in the live `intelligence` database.
+            // Keep the source data_type in the document; only the storage target is mapped here.
             "commodity" => "commodities",
-            "bi_rate" => "monetary_policy",
+            "bi_rate" => "bi_rate",
             "bps" => "economic_indicators",
-            "rss" => "market_articles",
+            "rss" => "articles",
             _ => continue,
         };
 
-        // Build upsert document
+        // Deterministic idempotency key: source/type/payload hash is represented by record.id.
+        // ArangoDB receives overwrite/upsert semantics, not duplicate POST inserts.
         let doc = json!({
             "_key": record.id,
             "source": record.source,
+            "data_type": record.data_type,
             "data": record.data,
             "timestamp": record.timestamp,
             "processed_at": Utc::now().to_rfc3339(),
         });
 
-        // POST to ArangoDB HTTP API
         let url = format!(
-            "{db_url}/_db/{db_name}/_api/document/{collection}",
+            "{db_url}/_db/{db_name}/_api/document/{collection}?overwriteMode=replace",
             db_url = arangodb_url,
             db_name = arangodb_db,
             collection = collection
@@ -491,14 +513,12 @@ async fn push_to_arangodb(staged_records: &[StagedRecord]) -> Result<()> {
                 if resp.status().is_success() {
                     info!("   ✅ Upserted {} → {}", record.id, collection);
                 } else {
-                    info!("   ⚠️  {} returned {}", collection, resp.status());
+                    let status = resp.status();
+                    return Err(anyhow!("ArangoDB upsert failed for {}: {}", record.id, status));
                 }
             }
             Err(e) => {
-                info!(
-                    "   📌 ArangoDB conn stub (HTTP not required for staging): {}",
-                    e
-                );
+                return Err(anyhow!("ArangoDB connection failed: {}", e));
             }
         }
     }
@@ -527,13 +547,9 @@ fn purge_old_records(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-async fn run_correlation(portfolio: bool) -> Result<()> {
+async fn run_correlation(_portfolio: bool) -> Result<()> {
     info!("🔗 Correlation Engine");
-    if portfolio {
-        info!("📊 Portfolio analysis:");
-        info!("  PTBA ↔ Coal (0.91), INCO ↔ Nickel (0.88), TAPG ↔ CPO (0.85)");
-        info!("  BMRI/BBRI ↔ BI Rate (0.72), ANTM ↔ Gold (0.80)");
-    }
+    info!("⚪ UNAVAILABLE — correlation computation is not implemented in this processor; no hardcoded estimates emitted");
     Ok(())
 }
 

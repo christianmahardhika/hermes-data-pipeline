@@ -1133,6 +1133,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

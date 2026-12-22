@@ -122,8 +122,14 @@ pub struct RawFeed {
 pub struct CleanedArticle {
     pub id: Option<String>,
     pub raw_id: String,
+    pub title: String,
+    pub content: String,
+    pub url: String,
+    pub source: String,
+    pub published_at: DateTime<Utc>,
     pub text: String,
     pub content_hash: String,
+    pub cleaned_at: DateTime<Utc>,
 }
 
 /// Labeled article with all required fields
@@ -131,6 +137,14 @@ pub struct CleanedArticle {
 pub struct LabeledArticle {
     pub id: Option<String>,
     pub cleaned_id: String,
+    pub sentiment: String,
+    pub sentiment_score: f32,
+    pub news_type: String,
+    pub news_subtype: String,
+    pub events: Vec<String>,
+    pub actors: Vec<String>,
+    pub relations: Vec<String>,
+    pub context: String,
     pub labels: Vec<String>,
     pub pattern_match: String,
     pub investment_signal: String,
