@@ -3,9 +3,11 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tracing::{info, warn, debug};
+use std::sync::Arc;
+use tracing::{info, warn, debug, error};
 use rust_decimal::Decimal;
 use async_trait::async_trait;
+use hermes_common::arangodb::ArangoOperations;
 
 /// BI Rate and monetary policy data
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +218,8 @@ pub struct BIRateMonitor {
     data_source: Box<dyn BIRateDataSource + Send + Sync>,
     endpoint_url: String,
     cache: HashMap<RateType, InterestRateData>,
+    /// Optional ArangoDB client for persisting monetary policy data
+    arango_client: Option<Arc<dyn ArangoOperations>>,
 }
 
 impl BIRateMonitor {
@@ -225,6 +229,58 @@ impl BIRateMonitor {
             data_source: Box::new(MockBIRateSource::new()),
             endpoint_url: endpoint_url.to_string(),
             cache: HashMap::new(),
+            arango_client: None,
+        }
+    }
+
+    /// Attach ArangoDB client for data persistence
+    pub fn with_arango(mut self, client: Arc<dyn ArangoOperations>) -> Self {
+        self.arango_client = Some(client);
+        self
+    }
+
+    /// Push interest rate data to ArangoDB `monetary_policy` collection.
+    /// Upserts based on rate_type + effective_date to avoid duplicates.
+    /// Silent operation — errors are logged but not propagated.
+    pub async fn push_to_arangodb(&self, rates: &HashMap<RateType, InterestRateData>) {
+        let client = match &self.arango_client {
+            Some(c) => c,
+            None => return,
+        };
+
+        for (rate_type, rate_data) in rates {
+            let doc = serde_json::json!({
+                "rate_type": format!("{:?}", rate_type),
+                "rate_type_display": rate_type.to_string(),
+                "current_rate": rate_data.current_rate.to_string(),
+                "previous_rate": rate_data.previous_rate.map(|r| r.to_string()),
+                "change_bps": rate_data.change_bps,
+                "effective_date": rate_data.effective_date.to_string(),
+                "announcement_date": rate_data.announcement_date.to_string(),
+                "next_meeting_date": rate_data.next_meeting_date.map(|d| d.to_string()),
+                "policy_stance": format!("{:?}", rate_data.policy_stance),
+                "collected_at": Utc::now().to_rfc3339(),
+            });
+
+            // Dedup key: rate_type + effective_date
+            let filter_value = serde_json::json!(format!(
+                "{}_{}", 
+                format!("{:?}", rate_type),
+                rate_data.effective_date
+            ));
+
+            if let Err(e) = client.upsert_document(
+                "monetary_policy",
+                "rate_date_key",
+                &filter_value,
+                &doc,
+            ).await {
+                error!(
+                    rate_type = %rate_type,
+                    error = %e,
+                    "Failed to push BI rate data to ArangoDB"
+                );
+            }
         }
     }
     

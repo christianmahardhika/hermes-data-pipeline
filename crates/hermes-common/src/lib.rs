@@ -10,6 +10,7 @@
 pub mod config;
 pub mod types;
 pub mod arangodb;
+pub mod arangodb_schemas;
 pub mod observability;
 
 // Re-export commonly used types

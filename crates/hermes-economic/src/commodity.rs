@@ -3,10 +3,12 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tracing::{info, warn, debug};
+use std::sync::Arc;
+use tracing::{info, warn, debug, error};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use async_trait::async_trait;
+use hermes_common::arangodb::ArangoOperations;
 
 /// Supported commodity types relevant to Indonesian economy
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -194,6 +196,8 @@ impl CommodityDataSource for MockCommoditySource {
 pub struct CommodityTracker {
     sources: Vec<Box<dyn CommodityDataSource + Send + Sync>>,
     supported_commodities: Vec<CommodityType>,
+    /// Optional ArangoDB client for persisting commodity data
+    arango_client: Option<Arc<dyn ArangoOperations>>,
 }
 
 impl CommodityTracker {
@@ -216,6 +220,60 @@ impl CommodityTracker {
                 CommodityType::Gold,
                 CommodityType::Oil,
             ],
+            arango_client: None,
+        }
+    }
+
+    /// Attach ArangoDB client for data persistence
+    pub fn with_arango(mut self, client: Arc<dyn ArangoOperations>) -> Self {
+        self.arango_client = Some(client);
+        self
+    }
+
+    /// Push commodity prices to ArangoDB `commodities` collection.
+    /// Upserts based on commodity type + timestamp date to avoid duplicates.
+    /// Silent operation — errors are logged but not propagated.
+    pub async fn push_to_arangodb(&self, prices: &HashMap<CommodityType, CommodityPrice>) {
+        let client = match &self.arango_client {
+            Some(c) => c,
+            None => return,
+        };
+
+        for (commodity_type, price) in prices {
+            let doc = serde_json::json!({
+                "commodity": format!("{:?}", commodity_type),
+                "commodity_display": commodity_type.to_string(),
+                "current_price": price.current_price.to_string(),
+                "currency": price.currency,
+                "unit": price.unit,
+                "timestamp": price.timestamp.to_rfc3339(),
+                "daily_change": price.daily_change.map(|d| d.to_string()),
+                "daily_change_percent": price.daily_change_percent.map(|d| d.to_string()),
+                "volume": price.volume,
+                "market_status": format!("{:?}", price.market_status),
+                "source": price.source,
+                "collected_at": Utc::now().to_rfc3339(),
+            });
+
+            // Use commodity + date as dedup key
+            let filter_value = serde_json::json!(format!(
+                "{}_{}", 
+                format!("{:?}", commodity_type),
+                price.timestamp.format("%Y-%m-%d")
+            ));
+
+            if let Err(e) = client.upsert_document(
+                "commodities",
+                "commodity_date_key",
+                &filter_value,
+                &doc,
+            ).await {
+                error!(
+                    commodity = %commodity_type,
+                    error = %e,
+                    "Failed to push commodity price to ArangoDB"
+                );
+            }
         }
     }
     

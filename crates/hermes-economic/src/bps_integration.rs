@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+use hermes_common::arangodb::ArangoOperations;
 
 /// BPS Government API configuration
 #[derive(Debug, Clone)]
@@ -91,6 +92,8 @@ pub struct BPSIntegrationService {
     config: BPSConfig,
     rate_limiter: Arc<RateLimiter<governor::state::NotKeyed, governor::state::InMemoryState, governor::clock::QuantaClock>>,
     critical_variables: HashMap<u32, String>,
+    /// Optional ArangoDB client for persisting economic indicators
+    arango_client: Option<Arc<dyn ArangoOperations>>,
 }
 
 impl BPSIntegrationService {
@@ -117,6 +120,59 @@ impl BPSIntegrationService {
             config,
             rate_limiter,
             critical_variables,
+            arango_client: None,
+        }
+    }
+
+    /// Attach ArangoDB client for data persistence
+    pub fn with_arango(mut self, client: Arc<dyn ArangoOperations>) -> Self {
+        self.arango_client = Some(client);
+        self
+    }
+
+    /// Push BPS data points to ArangoDB `economic_indicators` collection.
+    /// Upserts based on variable_id + period to avoid duplicates.
+    /// Silent operation — errors are logged but not propagated.
+    pub async fn push_to_arangodb(&self, data_points: &[BPSDataPoint]) {
+        let client = match &self.arango_client {
+            Some(c) => c,
+            None => return,
+        };
+
+        for dp in data_points {
+            let doc = serde_json::json!({
+                "variable_id": dp.variable_id,
+                "variable_name": dp.variable_name,
+                "value": dp.value,
+                "unit": dp.unit,
+                "period": dp.period,
+                "region": dp.region,
+                "timestamp": dp.timestamp.to_rfc3339(),
+                "quality_score": dp.quality_score,
+                "source": "BPS",
+                "collected_at": Utc::now().to_rfc3339(),
+            });
+
+            // Dedup key: variable_id + period
+            let filter_value = serde_json::json!(format!(
+                "{}_{}", 
+                dp.variable_id,
+                dp.period
+            ));
+
+            if let Err(e) = client.upsert_document(
+                "economic_indicators",
+                "variable_period_key",
+                &filter_value,
+                &doc,
+            ).await {
+                error!(
+                    variable_id = dp.variable_id,
+                    period = %dp.period,
+                    error = %e,
+                    "Failed to push BPS data point to ArangoDB"
+                );
+            }
         }
     }
 
@@ -172,7 +228,8 @@ impl BPSIntegrationService {
             
         let mut data_points = Vec::new();
         let var_name = self.critical_variables.get(&var_id)
-            .unwrap_or(&format!("Variable {}", var_id));
+            .cloned()
+            .unwrap_or_else(|| format!("Variable {}", var_id));
             
         for raw_data in api_response.data {
             if let Ok(value) = raw_data.value.parse::<f64>() {
