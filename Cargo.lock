@@ -1097,6 +1097,7 @@ dependencies = [
  "mockito",
  "quick-xml 0.31.0",
  "regex",
+ "reqwest 0.11.27",
  "scraper",
  "serde",
  "serde_json",
