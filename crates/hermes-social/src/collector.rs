@@ -31,6 +31,7 @@ pub enum SocialSource {
     HackerNews,
     Reddit,
     YouTube,
+    Rss,
 }
 
 /// Collection depth configuration
